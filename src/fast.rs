@@ -943,13 +943,14 @@ pub fn scan_subtree(
     threads: usize,
     progress: Arc<Progress>,
 ) -> Result<ScanResult> {
+    let target = fs::canonicalize(target).context("reading targeted refresh path")?;
     scan_scope(
         cache,
         options,
         threads,
         progress,
         None,
-        RequestedScope::Subtree(target.to_path_buf()),
+        RequestedScope::Subtree(target),
     )
 }
 

@@ -152,7 +152,7 @@ mod tests {
         symlink(&real, &alias).unwrap();
         assert_eq!(
             canonicalize_pending(&alias.join("missing/cache")).unwrap(),
-            real.join("missing/cache")
+            fs::canonicalize(&real).unwrap().join("missing/cache")
         );
     }
 }
