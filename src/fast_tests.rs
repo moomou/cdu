@@ -30,7 +30,7 @@ fn partial_directory_checkpoints_resume_without_restatting_saved_files() {
         &mut tree,
         &mut log,
         Event::Start {
-            root: root.as_os_str().as_bytes().to_vec(),
+            root: cache.root.as_os_str().as_bytes().to_vec(),
             info,
         },
     )
@@ -99,7 +99,7 @@ fn targeted_refresh_can_preempt_and_then_resume_a_partial_exact_scan() {
         &mut tree,
         &mut log,
         Event::Start {
-            root: root.as_os_str().as_bytes().to_vec(),
+            root: cache.root.as_os_str().as_bytes().to_vec(),
             info,
         },
     )

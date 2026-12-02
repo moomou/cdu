@@ -29,7 +29,7 @@ fn reusable_encoder_preserves_the_existing_wire_format() {
     let info = Info::from(&fs::symlink_metadata(&root).unwrap());
     for event in [
         Event::Start {
-            root: root.as_os_str().as_bytes().to_vec(),
+            root: cache.root.as_os_str().as_bytes().to_vec(),
             info,
         },
         report("x".repeat(16_000)),

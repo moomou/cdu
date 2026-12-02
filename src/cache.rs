@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     env,
+    ffi::OsString,
     fs::{self, DirBuilder, File, OpenOptions},
     os::unix::{
         ffi::OsStrExt,
@@ -44,7 +45,7 @@ impl Cache {
                 }
             }
         };
-        let base = fs::canonicalize(&base).unwrap_or(base);
+        let base = canonicalize_pending(&base)?;
         let mut key = blake3::Hasher::new();
         key.update(b"cdu-cache-v1\0");
         key.update(root.as_os_str().as_bytes());
@@ -77,6 +78,31 @@ impl Cache {
     }
 }
 
+fn canonicalize_pending(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    if let Ok(path) = fs::canonicalize(&absolute) {
+        return Ok(path);
+    }
+    let mut existing = absolute.as_path();
+    let mut missing = Vec::<OsString>::new();
+    while !existing.exists() {
+        missing.push(
+            existing
+                .file_name()
+                .context("cache path has no existing ancestor")?
+                .to_owned(),
+        );
+        existing = existing
+            .parent()
+            .context("cache path has no existing ancestor")?;
+    }
+    let mut canonical = fs::canonicalize(existing)?;
+    for component in missing.into_iter().rev() {
+        canonical.push(component);
+    }
+    Ok(canonical)
+}
+
 fn private_directory(path: &Path) -> Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     let metadata = fs::symlink_metadata(path)?;
@@ -99,6 +125,7 @@ fn private_directory(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn dropping_a_cache_lock_unlocks_inherited_descriptors() {
@@ -114,5 +141,18 @@ mod tests {
         let reacquired = cache.lock().unwrap();
         drop(reacquired);
         drop(duplicate);
+    }
+
+    #[test]
+    fn missing_cache_paths_resolve_symlinked_ancestors() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        let alias = temp.path().join("alias");
+        fs::create_dir(&real).unwrap();
+        symlink(&real, &alias).unwrap();
+        assert_eq!(
+            canonicalize_pending(&alias.join("missing/cache")).unwrap(),
+            real.join("missing/cache")
+        );
     }
 }
