@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::params;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    ffi::{CString, OsStr},
+    ffi::OsStr,
     fs, io,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
@@ -1017,21 +1017,7 @@ impl Scanner {
         if let Some(reason) = self.filesystems.get(&device) {
             return Ok(reason.clone());
         }
-        let path = CString::new(path.as_os_str().as_bytes())?;
-        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        // statfs initializes stat on success; CString remains alive for the syscall.
-        let result = unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) };
-        if result != 0 {
-            return Ok(None);
-        }
-        let kind = unsafe { stat.assume_init() }.f_type as u64;
-        let reason = match kind {
-            0x9fa0 | 0x62656572 | 0x1cd1 | 0x27e0eb | 0x63677270 | 0x64626720 | 0xcafe4a11
-            | 0x74726163 | 0x67596969 | 0x19800202 | 0x6e736673 => {
-                Some("virtual filesystem".to_owned())
-            }
-            _ => None,
-        };
+        let reason = crate::filesystem::is_virtual(path).then(|| "virtual filesystem".to_owned());
         self.filesystems.insert(device, reason.clone());
         Ok(reason)
     }

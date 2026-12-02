@@ -173,14 +173,7 @@ impl Journal {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path(cache, segment))?;
         let fresh = file.metadata()?.len() == 0;
-        file.set_len(SEGMENT_BYTES as u64)?;
-        // Reserve space before mapped writes, so a full cache filesystem yields an error, not SIGBUS.
-        let allocation =
-            unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, SEGMENT_BYTES as libc::off_t) };
-        if allocation != 0 {
-            return Err(std::io::Error::from_raw_os_error(allocation))
-                .context("reserving checkpoint space");
-        }
+        reserve(&file)?;
         // The root's exclusive lock is held throughout the mapping lifetime.
         // Existing frames are immutable; readers copy bytes through read(), not shared Rust references.
         let mut map = unsafe { MmapMut::map_mut(&file)? };
@@ -226,4 +219,45 @@ impl Journal {
         }
         Ok(self.sequence)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn reserve(file: &File) -> Result<()> {
+    file.set_len(SEGMENT_BYTES as u64)?;
+    // Reserve space before mapped writes, so a full cache filesystem yields an error, not SIGBUS.
+    let allocation =
+        unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, SEGMENT_BYTES as libc::off_t) };
+    if allocation != 0 {
+        return Err(std::io::Error::from_raw_os_error(allocation))
+            .context("reserving checkpoint space");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn reserve(file: &File) -> Result<()> {
+    let mut request = libc::fstore_t {
+        fst_flags: libc::F_ALLOCATECONTIG,
+        fst_posmode: libc::F_PEOFPOSMODE,
+        fst_offset: 0,
+        fst_length: SEGMENT_BYTES as libc::off_t,
+        fst_bytesalloc: 0,
+    };
+    let mut result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut request) };
+    if result == -1 {
+        request.fst_flags = libc::F_ALLOCATEALL;
+        request.fst_bytesalloc = 0;
+        result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut request) };
+    }
+    if result == -1 {
+        return Err(std::io::Error::last_os_error()).context("reserving checkpoint space");
+    }
+    ensure!(
+        request.fst_bytesalloc >= SEGMENT_BYTES as libc::off_t,
+        "filesystem reserved only {} of {} checkpoint bytes",
+        request.fst_bytesalloc,
+        SEGMENT_BYTES
+    );
+    file.set_len(SEGMENT_BYTES as u64)?;
+    Ok(())
 }

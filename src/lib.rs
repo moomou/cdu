@@ -1,10 +1,11 @@
-#[cfg(not(target_os = "linux"))]
-compile_error!("cdu currently supports Linux only");
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("cdu currently supports Linux and macOS");
 
 pub mod cache;
 mod db;
 pub mod estimate;
 pub mod fast;
+mod filesystem;
 pub mod indexing;
 mod journal;
 pub mod model;

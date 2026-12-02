@@ -1,6 +1,6 @@
 # cdu
 
-**Cached disk usage**, an ncdu-style Rust terminal browser for Linux.
+**Cached disk usage**, an ncdu-style Rust terminal browser for Linux and macOS.
 No daemon, filesystem watcher, scheduled task, telemetry, or scanned-file
 content reads.
 
@@ -25,8 +25,17 @@ Neither worker survives the application.
 
 ## Install
 
-Requires Linux, Rust 1.92+, and a C compiler for bundled SQLite. No separately
-installed SQLite library or administrator privileges are needed.
+Building from source requires Linux or macOS, Rust 1.92+, and a C compiler for
+bundled SQLite. No separately installed SQLite library or administrator
+privileges are needed.
+
+macOS universal binaries for Apple Silicon and Intel are attached to GitHub
+releases. Download the archive, then install it:
+
+```sh
+tar -xzf cdu-*-macos-universal.tar.gz
+install -m 0755 cdu "$HOME/.local/bin/cdu"
+```
 
 Clone and install:
 
@@ -314,7 +323,7 @@ current user and have mode 0700. Checkpoints contain filenames and metadata;
 they are private local data, not encrypted data.
 
 Filenames remain lossless bytes. Terminal control/bidi characters are escaped.
-Allocated bytes use Linux `st_blocks * 512`; apparent bytes use `st_size`.
+Allocated bytes use Unix `st_blocks * 512`; apparent bytes use `st_size`.
 Sparse files and symlinks are handled without reading target contents.
 Hard links count once and other aliases are marked `H`. Shared reflink extents
 are not physically deduplicated.

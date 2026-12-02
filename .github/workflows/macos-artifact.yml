@@ -1,0 +1,74 @@
+name: Build macOS artifact
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal
+          rustup override set 1.92.0
+      - name: Test library
+        run: cargo test --lib --locked
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Verify binary
+        run: |
+          strip target/release/cdu
+          target/release/cdu --version
+          file target/release/cdu
+          mkdir -p dist
+          cp target/release/cdu dist/cdu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cdu-macos-${{ matrix.arch }}
+          path: dist/cdu
+          if-no-files-found: error
+
+  package:
+    name: Package universal binary
+    needs: build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cdu-macos-arm64
+          path: inputs/arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: cdu-macos-x86_64
+          path: inputs/x86_64
+      - name: Build universal archive
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          mkdir -p stage release
+          lipo -create inputs/arm64/cdu inputs/x86_64/cdu -output stage/cdu
+          chmod 0755 stage/cdu
+          lipo -info stage/cdu
+          stage/cdu --version
+          tar -czf "release/cdu-${VERSION}-macos-universal.tar.gz" -C stage cdu
+          shasum -a 256 "release/cdu-${VERSION}-macos-universal.tar.gz" \
+            > "release/cdu-${VERSION}-macos-universal.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cdu-macos-universal
+          path: release/*
+          if-no-files-found: error

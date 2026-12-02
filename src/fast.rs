@@ -1597,29 +1597,7 @@ fn excluded_filesystem(path: &Path, device: u64, known: &mut HashMap<u64, bool>)
     if let Some(excluded) = known.get(&device) {
         return *excluded;
     }
-    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    let mut value = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // The path is NUL-terminated and statfs initializes value on success.
-    let excluded = if unsafe { libc::statfs(path.as_ptr(), value.as_mut_ptr()) } == 0 {
-        matches!(
-            unsafe { value.assume_init() }.f_type as u64,
-            0x9fa0
-                | 0x62656572
-                | 0x1cd1
-                | 0x27e0eb
-                | 0x63677270
-                | 0x64626720
-                | 0xcafe4a11
-                | 0x74726163
-                | 0x67596969
-                | 0x19800202
-                | 0x6e736673
-        )
-    } else {
-        false
-    };
+    let excluded = crate::filesystem::is_virtual(path);
     known.insert(device, excluded);
     excluded
 }

@@ -1,9 +1,9 @@
 [package]
 name = "cdu"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.92"
-description = "An ncdu-style disk usage browser with a persistent, incremental Linux index"
+description = "An ncdu-style disk usage browser with a persistent, incremental Unix index"
 repository = "https://github.com/moomou/cdu"
 readme = "README.md"
 
