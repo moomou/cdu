@@ -66,19 +66,22 @@ impl From<&Metadata> for Info {
 }
 
 // Platform stat field widths vary across supported architectures.
-#[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_cast)]
 impl From<&rustix::fs::Stat> for Info {
     fn from(meta: &rustix::fs::Stat) -> Self {
+        const IFMT: u32 = libc::S_IFMT as u32;
+        const IFDIR: u32 = libc::S_IFDIR as u32;
+        const IFREG: u32 = libc::S_IFREG as u32;
+        const IFLNK: u32 = libc::S_IFLNK as u32;
         Self {
             identity: Identity {
                 device: meta.st_dev as u64,
                 inode: meta.st_ino as u64,
             },
-            kind: match meta.st_mode as u32 & libc::S_IFMT {
-                libc::S_IFDIR => Kind::Directory,
-                libc::S_IFREG => Kind::File,
-                libc::S_IFLNK => Kind::Symlink,
+            kind: match meta.st_mode as u32 & IFMT {
+                IFDIR => Kind::Directory,
+                IFREG => Kind::File,
+                IFLNK => Kind::Symlink,
                 _ => Kind::Other,
             },
             size: meta.st_size as u64,
@@ -88,32 +91,6 @@ impl From<&rustix::fs::Stat> for Info {
             mtime_ns: meta.st_mtime_nsec as i64,
             ctime: meta.st_ctime as i64,
             ctime_ns: meta.st_ctime_nsec as i64,
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[allow(clippy::unnecessary_cast)]
-impl From<&rustix::fs::Stat> for Info {
-    fn from(meta: &rustix::fs::Stat) -> Self {
-        Self {
-            identity: Identity {
-                device: meta.st_dev as u64,
-                inode: meta.st_ino as u64,
-            },
-            kind: match meta.st_mode as u32 & libc::S_IFMT {
-                libc::S_IFDIR => Kind::Directory,
-                libc::S_IFREG => Kind::File,
-                libc::S_IFLNK => Kind::Symlink,
-                _ => Kind::Other,
-            },
-            size: meta.st_size as u64,
-            blocks: meta.st_blocks as u64,
-            links: meta.st_nlink as u64,
-            mtime: meta.st_mtimespec.tv_sec as i64,
-            mtime_ns: meta.st_mtimespec.tv_nsec as i64,
-            ctime: meta.st_ctimespec.tv_sec as i64,
-            ctime_ns: meta.st_ctimespec.tv_nsec as i64,
         }
     }
 }
