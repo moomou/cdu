@@ -72,6 +72,7 @@ pub struct Runtime {
     pub threads: usize,
     pub started: Instant,
     pub timing_path: Option<PathBuf>,
+    pub target: PathBuf,
 }
 
 struct Job {
@@ -90,13 +91,14 @@ struct Job {
 
 #[derive(Clone)]
 enum JobScope {
-    Main,
+    Main(PathBuf),
     Target(PathBuf),
 }
 
 struct Ready {
     tree: Arc<Tree>,
     report: Report,
+    scope_report: Report,
     scope: Id,
 }
 
@@ -106,11 +108,11 @@ struct ErrorReview {
 }
 
 impl ErrorReview {
-    fn load(cache: &Cache, tree: Option<&Tree>) -> Result<Self> {
+    fn load(cache: &Cache, tree: Option<&Tree>, scope: Id) -> Result<Self> {
         let entries = if let Some(tree) = tree {
-            tree.recorded_errors()?
+            tree.recorded_errors(scope)?
         } else {
-            read_errors(cache)?
+            read_errors(cache, scope)?
         };
         Ok(Self {
             entries,
@@ -118,11 +120,11 @@ impl ErrorReview {
         })
     }
 
-    fn reload(&mut self, cache: &Cache, tree: Option<&Tree>) -> Result<()> {
+    fn reload(&mut self, cache: &Cache, tree: Option<&Tree>, scope: Id) -> Result<()> {
         self.entries = if let Some(tree) = tree {
-            tree.recorded_errors()?
+            tree.recorded_errors(scope)?
         } else {
-            read_errors(cache)?
+            read_errors(cache, scope)?
         };
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
         Ok(())
@@ -152,8 +154,16 @@ impl Job {
         let worker_options = options.clone();
         let thread = thread::spawn(move || {
             let result = match worker_scope {
-                JobScope::Main => fast::scan(
+                JobScope::Main(path) if path == cache.root => fast::scan(
                     cache.clone(),
+                    &worker_options,
+                    threads,
+                    worker_progress.clone(),
+                    Some(preview_tx),
+                )?,
+                JobScope::Main(path) => fast::scan_subtree_with_preview(
+                    cache.clone(),
+                    &path,
                     &worker_options,
                     threads,
                     worker_progress.clone(),
@@ -170,6 +180,7 @@ impl Job {
             let fast::ScanResult {
                 tree,
                 report,
+                scope_report,
                 lock,
                 resumed,
                 scope,
@@ -178,10 +189,10 @@ impl Job {
                 let mut timing = timings.lock().unwrap();
                 if timing.full_size_interactive_us.is_none() {
                     timing.scan_complete_us = Some(started.elapsed().as_micros() as u64);
-                    timing.complete = report.complete && report.settled;
+                    timing.complete = scope_report.complete && scope_report.settled;
                     timing.resumed_scan = resumed;
-                    timing.totals = Some(report.totals);
-                    timing.scan_counters = Some(report.counters.clone());
+                    timing.totals = Some(scope_report.totals);
+                    timing.scan_counters = Some(scope_report.counters.clone());
                 }
             }
             if worker_progress.cancel.load(Ordering::Relaxed) {
@@ -190,6 +201,7 @@ impl Job {
             ready_tx.send(Ready {
                 tree: tree.clone(),
                 report,
+                scope_report,
                 scope,
             })?;
             if !index_after_scan {
@@ -229,7 +241,7 @@ impl Job {
     }
 
     fn interrupted_main(&self) -> Option<Options> {
-        (matches!(&self.scope, JobScope::Main) && !self.ready).then(|| self.options.clone())
+        (matches!(&self.scope, JobScope::Main(_)) && !self.ready).then(|| self.options.clone())
     }
 
     fn finished(&self) -> bool {
@@ -295,17 +307,31 @@ pub fn run(
         threads,
         started,
         timing_path,
+        target,
     } = runtime;
+    let home = target;
+    let reused_ancestor = home != cache.root;
     let mut tree = if cached_only && crate::journal::exists(&cache) {
         Some(fast::cached(&cache)?)
     } else {
         None
     };
+    let mut home_id = ROOT;
     let initial = if let Some(tree) = &tree {
-        Some(tree.snapshot(ROOT, &listing)?)
+        let snapshot = tree.snapshot_at(&home, &listing)?;
+        home_id = snapshot.directory;
+        Some(snapshot)
     } else if cache.database.exists() {
-        match read_snapshot(&cache, ROOT, &listing) {
-            Ok(snapshot) => Some(snapshot),
+        let result = if reused_ancestor {
+            crate::read_snapshot_at(&cache, &home, &listing)
+        } else {
+            read_snapshot(&cache, ROOT, &listing)
+        };
+        match result {
+            Ok(snapshot) => {
+                home_id = snapshot.directory;
+                Some(snapshot)
+            }
             Err(_) if !cached_only => None,
             Err(error) => return Err(error),
         }
@@ -326,12 +352,12 @@ pub fn run(
             threads,
             started,
             timings.clone(),
-            JobScope::Main,
+            JobScope::Main(home.clone()),
             true,
         )
     });
     let mut resume_main = None;
-    let mut directory = ROOT;
+    let mut directory = home_id;
     let mut selected = 0usize;
     let mut history = Vec::new();
     let mut help = false;
@@ -352,9 +378,20 @@ pub fn run(
         }
         if let Some(job) = &mut job {
             while let Ok(restored) = job.preview.try_recv() {
+                let Ok(next_home) = restored.directory_at_path(&home) else {
+                    continue;
+                };
+                home_id = next_home;
                 live_report = restored.report.clone().map(|mut report| {
                     report.mode = "cached".to_owned();
                     report.audit = None;
+                    if let Ok(home_dir) = restored.dir(home_id as u32) {
+                        report.totals = home_dir.totals;
+                        report.complete = restored
+                            .is_subtree_complete(home_id as u32)
+                            .unwrap_or(false)
+                            && home_dir.totals.errors == 0;
+                    }
                     report
                 });
                 install_tree(
@@ -365,19 +402,24 @@ pub fn run(
                     &mut history,
                     restored,
                     None,
+                    home_id,
                 );
                 if let Some(review) = &mut error_review {
-                    review.reload(&cache, tree.as_deref())?;
+                    review.reload(&cache, tree.as_deref(), home_id)?;
                 }
                 redraw = true;
             }
             if let Ok(Ready {
                 tree: ready,
                 report,
+                scope_report,
                 scope,
             }) = job.ready_result.try_recv()
             {
                 let targeted = matches!(&job.scope, JobScope::Target(_));
+                if let Ok(next_home) = ready.directory_at_path(&home) {
+                    home_id = next_home;
+                }
                 let preferred_scope = match (&job.scope, snapshot.as_ref()) {
                     (JobScope::Target(path), Some(snapshot))
                         if path.as_os_str().as_bytes() == snapshot.path_bytes.as_slice() =>
@@ -386,27 +428,43 @@ pub fn run(
                     }
                     _ => None,
                 };
+                let active_report = if !targeted {
+                    scope_report
+                } else if reused_ancestor {
+                    let mut scoped = report;
+                    if let Ok(home_dir) = ready.dir(home_id as u32) {
+                        scoped.totals = home_dir.totals;
+                        scoped.complete = scoped.settled
+                            && ready.is_subtree_complete(home_id as u32).unwrap_or(false)
+                            && home_dir.totals.errors == 0;
+                    }
+                    scoped
+                } else {
+                    report
+                };
                 message = if targeted {
                     if resume_main.is_some() {
                         format!(
-                            "{} dirs checked, {} files checked; selected subtree ready, resuming root refresh",
-                            report.counters.directories_checked, report.counters.files_statted,
+                            "{} dirs checked, {} files checked; selected subtree ready, resuming refresh",
+                            active_report.counters.directories_checked,
+                            active_report.counters.files_statted,
                         )
                     } else {
                         format!(
                             "{} dirs checked, {} files checked; selected subtree refreshed",
-                            report.counters.directories_checked, report.counters.files_statted,
+                            active_report.counters.directories_checked,
+                            active_report.counters.files_statted,
                         )
                     }
                 } else {
                     format!(
                         "{} dirs checked, {} enumerated, {} files checked; full tree ready",
-                        report.counters.directories_checked,
-                        report.counters.directories_enumerated,
-                        report.counters.files_statted,
+                        active_report.counters.directories_checked,
+                        active_report.counters.directories_enumerated,
+                        active_report.counters.files_statted,
                     )
                 };
-                live_report = Some(report);
+                live_report = Some(active_report);
                 install_tree(
                     &mut tree,
                     snapshot.as_ref(),
@@ -415,9 +473,10 @@ pub fn run(
                     &mut history,
                     ready,
                     preferred_scope,
+                    home_id,
                 );
                 if let Some(review) = &mut error_review {
-                    review.reload(&cache, tree.as_deref())?;
+                    review.reload(&cache, tree.as_deref(), home_id)?;
                 }
                 help = false;
                 job.ready = true;
@@ -430,7 +489,7 @@ pub fn run(
             let result = finished.result();
             if targeted && let Some(options) = resume_main.take() {
                 if let Err(error) = &result {
-                    message = format!("Targeted refresh error: {error:#}; resuming root refresh.");
+                    message = format!("Targeted refresh error: {error:#}; resuming refresh.");
                 }
                 job = Some(Job::start(
                     cache.clone(),
@@ -438,7 +497,7 @@ pub fn run(
                     threads,
                     started,
                     timings.clone(),
-                    JobScope::Main,
+                    JobScope::Main(home.clone()),
                     true,
                 ));
             } else {
@@ -460,16 +519,19 @@ pub fn run(
             if tree.is_some() || cache.database.exists() {
                 match read_view(&cache, tree.as_deref(), directory, &listing) {
                     Ok(mut value) => {
-                        let same_generation =
-                            value.report.as_ref().zip(live_report.as_ref()).is_some_and(
-                                |(cached, live)| cached.index_generation == live.index_generation,
-                            );
+                        let same_generation = match (value.report.as_ref(), live_report.as_ref()) {
+                            (Some(cached), Some(live)) => {
+                                cached.index_generation == live.index_generation
+                            }
+                            (None, None) => true,
+                            _ => false,
+                        };
                         if same_generation {
                             value.report = live_report.clone();
                         } else {
                             live_report = value.report.clone();
-                            if directory != ROOT {
-                                directory = ROOT;
+                            if directory != home_id {
+                                directory = home_id;
                                 selected = 0;
                                 history.clear();
                                 continue;
@@ -486,8 +548,8 @@ pub fn run(
                             snapshot = Some(value);
                         }
                     }
-                    Err(_) if directory != ROOT => {
-                        directory = ROOT;
+                    Err(_) if directory != home_id => {
+                        directory = home_id;
                         selected = 0;
                         history.clear();
                         continue;
@@ -498,6 +560,7 @@ pub fn run(
             }
             draw(
                 snapshot.as_ref(),
+                home_id,
                 selected,
                 &listing,
                 (width, height),
@@ -515,6 +578,7 @@ pub fn run(
         } else if job.is_some() && last_draw.elapsed() >= Duration::from_millis(100) {
             draw(
                 snapshot.as_ref(),
+                home_id,
                 selected,
                 &listing,
                 (width, height),
@@ -585,7 +649,7 @@ pub fn run(
                 };
                 match deletion {
                     Ok(()) => {
-                        if directory == ROOT {
+                        if directory == home_id {
                             resume_main = None;
                             job = Some(Job::start(
                                 cache.clone(),
@@ -593,7 +657,7 @@ pub fn run(
                                 threads,
                                 started,
                                 timings.clone(),
-                                JobScope::Main,
+                                JobScope::Main(home.clone()),
                                 true,
                             ));
                         } else if let Some(path) = refresh_path {
@@ -619,7 +683,7 @@ pub fn run(
                             threads,
                             started,
                             timings.clone(),
-                            JobScope::Main,
+                            JobScope::Main(home.clone()),
                             true,
                         ));
                     }
@@ -699,16 +763,18 @@ pub fn run(
                 }
             }
             KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h' | '<') => {
-                if let Some((parent, cursor)) = history.pop() {
-                    directory = parent;
-                    selected = cursor;
-                } else if let Some(parent) = snapshot.as_ref().and_then(|value| value.parent) {
-                    directory = parent;
-                    selected = 0;
+                if directory != home_id {
+                    if let Some((parent, cursor)) = history.pop() {
+                        directory = parent;
+                        selected = cursor;
+                    } else if let Some(parent) = snapshot.as_ref().and_then(|value| value.parent) {
+                        directory = parent;
+                        selected = 0;
+                    }
                 }
             }
             KeyCode::Char('?') => help = true,
-            KeyCode::Char('E') => match ErrorReview::load(&cache, tree.as_deref()) {
+            KeyCode::Char('E') => match ErrorReview::load(&cache, tree.as_deref(), home_id) {
                 Ok(review) => {
                     message = format!("{} recorded errors.", review.entries.len());
                     error_review = Some(review);
@@ -750,7 +816,7 @@ pub fn run(
             KeyCode::Char('r' | 'R') => {
                 let mut options = scan_options.clone();
                 options.exact = key.code == KeyCode::Char('R');
-                if directory == ROOT {
+                if directory == home_id {
                     resume_main = None;
                     drop(job.take());
                     job = Some(Job::start(
@@ -759,10 +825,14 @@ pub fn run(
                         threads,
                         started,
                         timings.clone(),
-                        JobScope::Main,
+                        JobScope::Main(home.clone()),
                         true,
                     ));
-                    message = "Refreshing the scan root.".to_owned();
+                    message = if reused_ancestor {
+                        format!("Refreshing {} only.", display_name(home.as_os_str()))
+                    } else {
+                        "Refreshing the scan root.".to_owned()
+                    };
                 } else if let Some(snapshot) = &snapshot {
                     if resume_main.is_none() {
                         resume_main = job.as_ref().and_then(Job::interrupted_main);
@@ -831,6 +901,7 @@ pub fn run(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_tree(
     current: &mut Option<Arc<Tree>>,
     snapshot: Option<&Snapshot>,
@@ -839,6 +910,7 @@ fn install_tree(
     history: &mut Vec<(Id, usize)>,
     next: Arc<Tree>,
     preferred: Option<Id>,
+    home_id: Id,
 ) {
     let previous_epoch = current.as_ref().map(|tree| tree.epoch);
     let path =
@@ -848,7 +920,7 @@ fn install_tree(
             path.as_deref()
                 .and_then(|path| next.directory_at_path(path).ok())
         })
-        .unwrap_or(ROOT);
+        .unwrap_or(home_id);
     if previous_epoch != Some(next.epoch) || next_directory != *directory {
         history.clear();
         *selected = 0;
@@ -873,6 +945,7 @@ fn read_view(
 #[allow(clippy::too_many_arguments)]
 fn draw(
     snapshot: Option<&Snapshot>,
+    home_id: Id,
     selected: usize,
     options: &ListOptions,
     (width, height): (u16, u16),
@@ -1079,7 +1152,7 @@ fn draw(
             } else {
                 progress_text(&job.progress, options.apparent)
             }
-        } else if snapshot.directory == ROOT && !cached_only {
+        } else if snapshot.directory == home_id && !cached_only {
             snapshot
                 .report
                 .as_ref()

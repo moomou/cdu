@@ -335,13 +335,102 @@ impl Tree {
         Ok(directory as Id)
     }
 
-    pub(crate) fn recorded_errors(&self) -> Result<Vec<RecordedError>> {
-        let mut errors = Vec::new();
-        for (id, active) in self.active.iter().enumerate() {
-            if !active {
-                continue;
+    pub(crate) fn can_reuse_scope(
+        &self,
+        target: &Path,
+        cache_base: &Path,
+        require_present: bool,
+    ) -> bool {
+        let Ok(relative) = target.strip_prefix(&self.root) else {
+            return false;
+        };
+        let mut directory = ROOT as u32;
+        let mut path = self.root.clone();
+        let mut components = relative.components();
+        while let Some(component) = components.next() {
+            let Component::Normal(name) = component else {
+                if matches!(component, Component::CurDir) {
+                    continue;
+                }
+                return false;
+            };
+            path.push(name);
+            let Ok(dir) = self.dir(directory) else {
+                return false;
+            };
+            if let Some(entry) = dir
+                .entries()
+                .find(|entry| entry.name.as_ref() == name.as_bytes())
+            {
+                if entry.info.kind != Kind::Directory
+                    || entry.directory == 0
+                    || entry.flags & EXCLUDED != 0
+                {
+                    return false;
+                }
+                directory = entry.directory;
+            } else if require_present {
+                return false;
+            } else {
+                // Remaining path components are not yet in the checkpoint; verify they are
+                // navigable non-virtual directories and do not alias another live directory.
+                let check = |step: &Path| -> bool {
+                    if step.starts_with(cache_base) || crate::filesystem::is_virtual(step) {
+                        return false;
+                    }
+                    let Ok(metadata) = fs::symlink_metadata(step) else {
+                        return false;
+                    };
+                    let info = Info::from(&metadata);
+                    if info.kind != Kind::Directory {
+                        return false;
+                    }
+                    if let Some(old) = self.directories.iter().enumerate().find_map(|(id, item)| {
+                        item.as_ref()
+                            .filter(|item| item.info.identity == info.identity)
+                            .map(|_| id as u32)
+                    }) {
+                        if old == ROOT as u32 || old == directory {
+                            return false;
+                        }
+                        let old_path = self.path(old).ok();
+                        let same_path = old_path.as_ref().is_some_and(|old| old == step);
+                        let still_linked = old_path
+                            .as_ref()
+                            .and_then(|old| fs::symlink_metadata(old).ok())
+                            .is_some_and(|meta| Info::from(&meta).identity == info.identity);
+                        if !same_path && still_linked {
+                            return false;
+                        }
+                    }
+                    true
+                };
+                if !check(&path) {
+                    return false;
+                }
+                for rest in components {
+                    let Component::Normal(part) = rest else {
+                        if matches!(rest, Component::CurDir) {
+                            continue;
+                        }
+                        return false;
+                    };
+                    path.push(part);
+                    if !check(&path) {
+                        return false;
+                    }
+                }
+                return true;
             }
-            let id = id as u32;
+        }
+        true
+    }
+
+    pub(crate) fn recorded_errors(&self, scope: Id) -> Result<Vec<RecordedError>> {
+        ensure!(scope > 0, "not a directory");
+        let scope_id = u32::try_from(scope)?;
+        let mut errors = Vec::new();
+        for id in subtree_directories(self, scope_id)? {
             let directory = self.dir(id)?;
             let path = self.path(id)?;
             if let Some(message) = &directory.error {
@@ -349,8 +438,8 @@ impl Tree {
                     path.as_os_str().as_bytes().to_vec(),
                     RecordedError {
                         path: display_name(path.as_os_str()),
-                        directory: if directory.parent == 0 {
-                            ROOT
+                        directory: if id == scope_id || directory.parent == 0 {
+                            scope
                         } else {
                             directory.parent as Id
                         },
@@ -396,6 +485,15 @@ impl Tree {
                     .as_ref()
                     .is_some_and(|dir| dir.complete)
             })
+    }
+
+    pub(crate) fn is_subtree_complete(&self, scope: u32) -> Result<bool> {
+        for id in subtree_directories(self, scope)? {
+            if !self.dir(id)?.complete {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn aggregate(&mut self) -> Result<()> {
@@ -455,6 +553,20 @@ impl Tree {
             }
         }
         Ok(())
+    }
+
+    pub fn snapshot_at(&self, target: &Path, options: &ListOptions) -> Result<Snapshot> {
+        let id = self.directory_at_path(target)?;
+        let mut snapshot = self.snapshot(id, options)?;
+        if id != ROOT
+            && let Some(report) = &mut snapshot.report
+        {
+            report.totals = snapshot.totals;
+            report.complete =
+                self.is_subtree_complete(u32::try_from(id)?)? && snapshot.totals.errors == 0;
+            report.audit = None;
+        }
+        Ok(snapshot)
     }
 
     pub fn snapshot(&self, id: Id, options: &ListOptions) -> Result<Snapshot> {
@@ -708,6 +820,7 @@ enum Found {
 pub struct ScanResult {
     pub tree: Arc<Tree>,
     pub report: Report,
+    pub scope_report: Report,
     pub lock: Arc<CacheLock>,
     pub resumed: bool,
     pub scope: Id,
@@ -943,13 +1056,24 @@ pub fn scan_subtree(
     threads: usize,
     progress: Arc<Progress>,
 ) -> Result<ScanResult> {
+    scan_subtree_with_preview(cache, target, options, threads, progress, None)
+}
+
+pub(crate) fn scan_subtree_with_preview(
+    cache: Cache,
+    target: &Path,
+    options: &ScanOptions,
+    threads: usize,
+    progress: Arc<Progress>,
+    preview: Option<Sender<Arc<Tree>>>,
+) -> Result<ScanResult> {
     let target = fs::canonicalize(target).context("reading targeted refresh path")?;
     scan_scope(
         cache,
         options,
         threads,
         progress,
-        None,
+        preview,
         RequestedScope::Subtree(target),
     )
 }
@@ -1038,12 +1162,12 @@ fn scan_scope(
     let mut live_disk = if full {
         root_info.disk()
     } else {
-        tree.dir(ROOT as u32)?.totals.disk_bytes
+        tree.dir(scan_root)?.totals.disk_bytes
     };
     let mut live_apparent = if full {
         root_info.size
     } else {
-        tree.dir(ROOT as u32)?.totals.apparent_bytes
+        tree.dir(scan_root)?.totals.apparent_bytes
     };
     let mut live_links = HashSet::new();
     let mut known_dirs: HashMap<Identity, u32> = tree
@@ -1344,6 +1468,7 @@ fn scan_scope(
     }
     let cancelled = progress.cancel.load(Ordering::Relaxed);
     let mut audit = None;
+    let mut scoped_audit = None;
     let mut valid_audit = true;
     if !(full || cancelled || targeted && options.exact) {
         let scoped = audit_files(
@@ -1355,45 +1480,51 @@ fn scan_scope(
             scan_root,
         )?;
         valid_audit = scoped.status != "incomplete";
-        if !targeted {
+        if targeted {
+            scoped_audit = Some(scoped);
+        } else {
             audit = Some(scoped);
         }
     }
     let total = tree.dir(ROOT as u32)?.totals;
+    let scope_total = tree.dir(scan_root)?.totals;
     counters.walk_us = started.elapsed().as_micros() as u64;
     counters.elapsed_us = counters.walk_us;
     counters.checkpoint_records = journal.sequence - before_sequence;
+    let completed_at_unix_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    let mode = if targeted {
+        if options.exact {
+            "targeted_full"
+        } else {
+            "targeted"
+        }
+    } else if full {
+        "full"
+    } else {
+        "incremental"
+    }
+    .to_owned();
+    let reason = if targeted && options.exact {
+        "targeted full metadata scan"
+    } else if targeted {
+        "targeted directory validation and file audit"
+    } else if resumed {
+        "resuming checkpointed scan"
+    } else if full {
+        "parallel full metadata scan"
+    } else {
+        "directory validation and file audit"
+    }
+    .to_owned();
     let report = Report {
         index_generation: journal.sequence,
-        mode: if targeted {
-            if options.exact {
-                "targeted_full"
-            } else {
-                "targeted"
-            }
-        } else if full {
-            "full"
-        } else {
-            "incremental"
-        }
-        .to_owned(),
-        reason: if targeted && options.exact {
-            "targeted full metadata scan"
-        } else if targeted {
-            "targeted directory validation and file audit"
-        } else if resumed {
-            "resuming checkpointed scan"
-        } else if full {
-            "parallel full metadata scan"
-        } else {
-            "directory validation and file audit"
-        }
-        .to_owned(),
-        completed_at_unix_ms: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64,
+        mode: mode.clone(),
+        reason: reason.clone(),
+        completed_at_unix_ms,
         complete: !cancelled && tree.is_complete() && total.errors == 0 && valid_audit,
         settled: settled && !cancelled && valid_audit,
         totals: total,
-        counters,
+        counters: counters.clone(),
         audit,
         warning: if cancelled {
             Some("Paused; scan checkpoints will resume next time.".to_owned())
@@ -1410,6 +1541,37 @@ fn scan_scope(
             None
         },
     };
+    let scope_report = if targeted {
+        let complete = !cancelled
+            && tree.is_subtree_complete(scan_root)?
+            && scope_total.errors == 0
+            && valid_audit;
+        Report {
+            index_generation: journal.sequence,
+            mode,
+            reason,
+            completed_at_unix_ms,
+            complete,
+            settled: settled && !cancelled && valid_audit,
+            totals: scope_total,
+            counters,
+            audit: scoped_audit,
+            warning: if cancelled {
+                Some("Paused; scan checkpoints will resume next time.".to_owned())
+            } else if scope_total.errors > 0 {
+                Some("Some metadata was unreadable; totals are incomplete.".to_owned())
+            } else if !options.exact {
+                Some(
+                    "Cached file sizes may be stale; file-audit bounds remain conditional."
+                        .to_owned(),
+                )
+            } else {
+                None
+            },
+        }
+    } else {
+        report.clone()
+    };
     append(
         &mut tree,
         &mut journal,
@@ -1417,13 +1579,14 @@ fn scan_scope(
     )?;
     progress
         .disk_bytes
-        .store(total.disk_bytes, Ordering::Relaxed);
+        .store(scope_total.disk_bytes, Ordering::Relaxed);
     progress
         .apparent_bytes
-        .store(total.apparent_bytes, Ordering::Relaxed);
+        .store(scope_total.apparent_bytes, Ordering::Relaxed);
     Ok(ScanResult {
         tree: Arc::new(tree),
         report,
+        scope_report,
         lock,
         resumed,
         scope: scan_root as Id,
@@ -1613,14 +1776,10 @@ fn audit_files(
 ) -> Result<estimate::Audit> {
     let mut population = Vec::new();
     let mut largest = BinaryHeap::new();
-    let mut identities = HashSet::new();
     for id in subtree_directories(tree, scope)? {
         let dir = tree.dir(id)?;
         for (at, entry) in dir.entries().enumerate() {
-            if entry.directory == 0
-                && entry.flags & EXCLUDED == 0
-                && identities.insert(entry.info.identity)
-            {
+            if entry.directory == 0 && entry.flags & EXCLUDED == 0 && dir.counted[at] == 1 {
                 let key = (id, at as u32);
                 population.push(key);
                 if options.priority > 0 {

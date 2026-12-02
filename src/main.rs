@@ -4,8 +4,8 @@ use cdu::{
     cache::Cache,
     estimate::AuditOptions,
     fast,
-    model::{ROOT, display_name},
-    read_snapshot,
+    model::display_name,
+    read_snapshot_at,
     scan::{Options, Progress},
     ui::human_bytes,
 };
@@ -86,6 +86,9 @@ struct Cli {
     /// Print the cache directory's absolute path and exit
     #[arg(long)]
     cache_path: bool,
+    /// Do not search parent directories for a reusable index
+    #[arg(long)]
+    no_parent_cache: bool,
     /// Bounded filesystem-discovery parallelism
     #[arg(long, default_value_t = 2)]
     threads: usize,
@@ -120,7 +123,21 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli, started: Instant) -> Result<u8> {
-    let cache = Cache::new(&cli.path, cli.cache_dir.as_deref(), cli.one_file_system)?;
+    let resolved = if cli.no_parent_cache {
+        let cache = Cache::new(&cli.path, cli.cache_dir.as_deref(), cli.one_file_system)?;
+        let target = cache.root.clone();
+        cdu::cache::Resolved { cache, target }
+    } else {
+        Cache::resolve(
+            &cli.path,
+            cli.cache_dir.as_deref(),
+            cli.one_file_system,
+            cli.cached,
+        )?
+    };
+    let reused_ancestor = resolved.reused_ancestor();
+    let cache = resolved.cache;
+    let target = resolved.target;
     if cli.cache_path {
         println!("{}", cache.directory.display());
         return Ok(0);
@@ -165,32 +182,44 @@ fn run(cli: Cli, started: Instant) -> Result<u8> {
                 threads: cli.threads,
                 started,
                 timing_path: cli.timings_json,
+                target,
             },
         )?;
         return Ok(0);
     }
     let mut snapshot = if cli.cached {
         if fast::has_checkpoint(&cache) {
-            fast::cached(&cache)?.snapshot(ROOT, &listing)?
+            fast::cached(&cache)?.snapshot_at(&target, &listing)?
         } else {
-            read_snapshot(&cache, ROOT, &listing)?
+            read_snapshot_at(&cache, &target, &listing)?
         }
     } else {
-        let result = fast::scan(
-            cache.clone(),
-            &options,
-            cli.threads,
-            Arc::new(Progress::default()),
-            None,
-        )?;
-        let snapshot = result.tree.snapshot(ROOT, &listing)?;
+        let result = if reused_ancestor {
+            fast::scan_subtree(
+                cache.clone(),
+                &target,
+                &options,
+                cli.threads,
+                Arc::new(Progress::default()),
+            )?
+        } else {
+            fast::scan(
+                cache.clone(),
+                &options,
+                cli.threads,
+                Arc::new(Progress::default()),
+                None,
+            )?
+        };
+        let mut snapshot = result.tree.snapshot(result.scope, &listing)?;
+        snapshot.report = Some(result.scope_report.clone());
         if let Some(path) = cli.timings_json {
             let timings = cdu::ui::Timings {
                 scan_complete_us: Some(started.elapsed().as_micros() as u64),
-                complete: result.report.complete,
+                complete: result.scope_report.complete,
                 resumed_scan: result.resumed,
-                totals: Some(result.report.totals),
-                scan_counters: Some(result.report.counters),
+                totals: Some(result.scope_report.totals),
+                scan_counters: Some(result.scope_report.counters),
                 ..cdu::ui::Timings::default()
             };
             std::fs::write(path, serde_json::to_vec_pretty(&timings)?)?;
@@ -297,7 +326,7 @@ fn run(cli: Cli, started: Instant) -> Result<u8> {
     }
     if cli.error_bytes.is_some() {
         let met = snapshot.report.as_ref().is_some_and(|report| {
-            if report.mode == "full" {
+            if report.mode == "full" || report.mode == "targeted_full" {
                 return report.complete && report.settled;
             }
             report.audit.as_ref().is_some_and(|audit| {

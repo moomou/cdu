@@ -12,4 +12,4 @@ pub mod model;
 pub mod scan;
 pub mod ui;
 
-pub use db::{ListOptions, Snapshot, Sort, read_snapshot};
+pub use db::{ListOptions, Snapshot, Sort, read_snapshot, read_snapshot_at};

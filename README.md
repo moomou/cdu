@@ -220,6 +220,7 @@ to build a lookup index. A later interactive visit can finish that work.
 | `cdu -a PATH` | Apparent size instead of allocated bytes |
 | `cdu -x PATH` | Stay on the root filesystem |
 | `cdu --threads 2 PATH` | Set bounded metadata parallelism; supported range 1-8 |
+| `cdu --no-parent-cache PATH` | Use a cache rooted strictly at `PATH` instead of reusing an ancestor index |
 
 Without a terminal, cdu prints a table. `--no-ui` selects that mode explicitly.
 JSON is a directory snapshot, not an ncdu-compatible whole-tree export.
@@ -318,7 +319,10 @@ $XDG_CACHE_HOME/cdu
 $HOME/.cache/cdu
 ```
 
-`cdu --cache-path PATH` prints the cache directory. It must be owned by the
+`cdu --cache-path PATH` prints the cache directory. By default, `cdu` walks
+upward from `PATH` to `/` and reuses the nearest compatible ancestor index,
+scoping scans, totals, navigation, and error review to `PATH`; pass
+`--no-parent-cache` to opt out. The cache directory must be owned by the
 current user and have mode 0700. Checkpoints contain filenames and metadata;
 they are private local data, not encrypted data.
 

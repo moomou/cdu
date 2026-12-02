@@ -232,7 +232,7 @@ fn recorded_errors_include_directory_failures_and_unreadable_entries() {
     .unwrap();
     tree.aggregate().unwrap();
 
-    let errors = tree.recorded_errors().unwrap();
+    let errors = tree.recorded_errors(ROOT).unwrap();
     assert_eq!(errors.len(), 2);
     assert!(errors[0].path.ends_with("/blocked"));
     assert_eq!(errors[0].message, "permission denied");

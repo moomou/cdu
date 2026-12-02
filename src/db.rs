@@ -14,7 +14,7 @@ use std::{
     ffi::OsStr,
     fmt::Write as _,
     os::unix::ffi::OsStrExt,
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -568,7 +568,23 @@ pub fn read_snapshot(cache: &Cache, directory: Id, options: &ListOptions) -> Res
     })
 }
 
-pub(crate) fn read_errors(cache: &Cache) -> Result<Vec<RecordedError>> {
+pub fn read_snapshot_at(cache: &Cache, target: &Path, options: &ListOptions) -> Result<Snapshot> {
+    let id = directory_at_path(cache, target)?;
+    let mut snapshot = read_snapshot(cache, id, options)?;
+    if id != ROOT
+        && let Some(report) = &mut snapshot.report
+    {
+        report.totals = snapshot.totals;
+        report.complete = report.complete && snapshot.totals.errors == 0;
+        report.audit = None;
+    }
+    Ok(snapshot)
+}
+
+pub(crate) fn directory_at_path(cache: &Cache, target: &Path) -> Result<Id> {
+    let relative = target
+        .strip_prefix(&cache.root)
+        .context("directory path escaped the cache root")?;
     let conn = Connection::open_with_flags(
         &cache.database,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -583,10 +599,61 @@ pub(crate) fn read_errors(cache: &Cache) -> Result<Vec<RecordedError>> {
         version == 2,
         "unsupported cache format; run without --cached to upgrade an older index"
     );
-    let rows: Vec<(Id, Option<Id>, String)> = conn
-        .prepare("SELECT id,parent,error FROM nodes WHERE error IS NOT NULL")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+    let mut directory = ROOT;
+    let mut statement =
+        conn.prepare_cached("SELECT id,kind,excluded FROM nodes WHERE parent=?1 AND name=?2")?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            ensure!(
+                matches!(component, Component::CurDir),
+                "invalid directory path"
+            );
+            continue;
+        };
+        let (id, kind, excluded): (Id, i64, Option<String>) = statement
+            .query_row(params![directory, name.as_bytes()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .context("directory is not in the index")?;
+        ensure!(
+            kind == Kind::Directory as i64 && excluded.is_none(),
+            "directory is not navigable in the index"
+        );
+        directory = id;
+    }
+    Ok(directory)
+}
+
+pub(crate) fn read_errors(cache: &Cache, scope: Id) -> Result<Vec<RecordedError>> {
+    let conn = Connection::open_with_flags(
+        &cache.database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .context("no readable index; run cdu without --cached first")?;
+    conn.busy_timeout(Duration::from_secs(2))?;
+    conn.execute_batch("BEGIN")?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    ensure!(
+        version == 2,
+        "unsupported cache format; run without --cached to upgrade an older index"
+    );
+    let rows: Vec<(Id, Option<Id>, String)> = if scope == ROOT {
+        conn.prepare("SELECT id,parent,error FROM nodes WHERE error IS NOT NULL")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    } else {
+        conn.prepare(
+            "WITH RECURSIVE subtree(id) AS (
+                SELECT ?1 UNION ALL SELECT nodes.id FROM nodes JOIN subtree ON nodes.parent=subtree.id
+             ) SELECT nodes.id,nodes.parent,nodes.error
+               FROM nodes JOIN subtree ON nodes.id=subtree.id
+               WHERE nodes.error IS NOT NULL",
+        )?
+        .query_map([scope], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?
+    };
     let mut errors = Vec::with_capacity(rows.len());
     for (id, parent, message) in rows {
         let path = indexed_path(&conn, cache, id)?;
@@ -594,7 +661,11 @@ pub(crate) fn read_errors(cache: &Cache) -> Result<Vec<RecordedError>> {
             path.as_os_str().as_bytes().to_vec(),
             RecordedError {
                 path: display_name(path.as_os_str()),
-                directory: parent.unwrap_or(ROOT),
+                directory: if id == scope {
+                    scope
+                } else {
+                    parent.unwrap_or(scope)
+                },
                 message,
             },
         ));
@@ -683,7 +754,7 @@ mod tests {
             .unwrap();
         drop(store);
 
-        let errors = read_errors(&cache).unwrap();
+        let errors = read_errors(&cache, ROOT).unwrap();
         assert_eq!(errors.len(), 1);
         assert!(errors[0].path.ends_with("/blocked"));
         assert_eq!(errors[0].directory, ROOT);

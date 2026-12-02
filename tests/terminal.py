@@ -131,6 +131,37 @@ class TerminalTests(unittest.TestCase):
             finally:
                 terminal.close()
 
+    def test_subdirectory_reuses_ancestor_index_in_terminal(self):
+        with tempfile.TemporaryDirectory(prefix="cdu-ancestor-") as temp:
+            root = pathlib.Path(temp) / "tree"
+            cache = pathlib.Path(temp) / "cache"
+            sub = root / "sub"
+            other = root / "other"
+            sub.mkdir(parents=True)
+            other.mkdir(parents=True)
+            (sub / "leaf").write_bytes(b"data")
+            (other / "sibling").write_bytes(b"sibling")
+            subprocess.run(
+                [os.environ["CDU_TEST_BINARY"], str(root), "--cache-dir", str(cache),
+                 "--quick", "--summary"],
+                check=True, stdout=subprocess.DEVNULL, timeout=15,
+            )
+            terminal = Terminal(sub, cache)
+            try:
+                terminal.wait_for(str(sub).encode())
+                terminal.wait_for(b"leaf")
+                terminal.wait_for(b"[ready]")
+                # Pressing h at the session root must not escape into the ancestor index.
+                start = terminal.send(b"h")
+                (sub / "fresh").write_bytes(b"fresh")
+                start = terminal.send(b"r")
+                terminal.wait_for(str(sub).encode(), start)
+                terminal.wait_for(b"fresh", start)
+                self.assertNotIn(b"sibling", terminal.output)
+                terminal.quit()
+            finally:
+                terminal.close()
+
     def test_cancel_exits_without_leaving_a_writer(self):
         with tempfile.TemporaryDirectory(prefix="cdu-cancel-") as temp:
             root = pathlib.Path(temp) / "tree"
