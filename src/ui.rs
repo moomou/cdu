@@ -14,7 +14,10 @@ use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute, queue,
     style::{Attribute, Print, SetAttribute},
-    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{
+        self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate,
+        EnterAlternateScreen, LeaveAlternateScreen,
+    },
 };
 use serde::Serialize;
 use std::{
@@ -30,6 +33,8 @@ use std::{
     time::{Duration, Instant},
 };
 use unicode_width::UnicodeWidthChar;
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 struct Terminal;
 
@@ -369,6 +374,7 @@ pub fn run(
     let mut redraw = true;
     let mut input_pending = false;
     let mut last_draw = Instant::now();
+    let mut screen = Screen::default();
     loop {
         let (width, height) = terminal::size()?;
         let page = usize::from(height.saturating_sub(7)).max(1);
@@ -559,6 +565,7 @@ pub fn run(
                 }
             }
             draw(
+                &mut screen,
                 snapshot.as_ref(),
                 home_id,
                 selected,
@@ -575,8 +582,9 @@ pub fn run(
             )?;
             last_draw = Instant::now();
             redraw = false;
-        } else if job.is_some() && last_draw.elapsed() >= Duration::from_millis(100) {
+        } else if job.is_some() && last_draw.elapsed() >= PROGRESS_INTERVAL {
             draw(
+                &mut screen,
                 snapshot.as_ref(),
                 home_id,
                 selected,
@@ -942,8 +950,79 @@ fn read_view(
     }
 }
 
+#[derive(Default)]
+struct Screen {
+    size: (u16, u16),
+    rows: Vec<(bool, String)>,
+}
+
+impl Screen {
+    fn flush(
+        &mut self,
+        writer: &mut impl Write,
+        size: (u16, u16),
+        next: Vec<(bool, String)>,
+    ) -> io::Result<()> {
+        let resized = self.size != size;
+        if !resized && self.rows == next {
+            return Ok(());
+        }
+        let mut buffer = Vec::new();
+        queue!(buffer, BeginSynchronizedUpdate)?;
+        if resized && self.size != (0, 0) {
+            queue!(buffer, Clear(ClearType::All))?;
+        }
+        for (row, entry) in next.iter().enumerate() {
+            if !resized && self.rows.get(row) == Some(entry) {
+                continue;
+            }
+            queue!(buffer, MoveTo(0, row as u16))?;
+            if entry.0 {
+                queue!(buffer, SetAttribute(Attribute::Reverse))?;
+            }
+            queue!(buffer, Print(&entry.1))?;
+            if entry.0 {
+                queue!(buffer, SetAttribute(Attribute::Reset))?;
+            }
+            queue!(buffer, Clear(ClearType::UntilNewLine))?;
+        }
+        queue!(buffer, EndSynchronizedUpdate)?;
+        writer.write_all(&buffer)?;
+        writer.flush()?;
+        self.size = size;
+        self.rows = next;
+        Ok(())
+    }
+}
+
+struct Frame {
+    width: usize,
+    rows: Vec<(bool, String)>,
+}
+
+impl Frame {
+    fn new(width: u16, height: u16) -> Self {
+        Self {
+            width: usize::from(width),
+            rows: vec![(false, String::new()); usize::from(height)],
+        }
+    }
+
+    fn line(&mut self, row: u16, text: &str) {
+        self.styled(row, false, text);
+    }
+
+    fn styled(&mut self, row: u16, reverse: bool, text: &str) {
+        let Some(slot) = self.rows.get_mut(usize::from(row)) else {
+            return;
+        };
+        *slot = (reverse, crop(text, self.width));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
+    screen: &mut Screen,
     snapshot: Option<&Snapshot>,
     home_id: Id,
     selected: usize,
@@ -958,12 +1037,11 @@ fn draw(
     job: Option<&Job>,
     cached_only: bool,
 ) -> Result<()> {
-    let mut buffer = Vec::new();
-    queue!(buffer, MoveTo(0, 0), Clear(ClearType::All))?;
-    let width = usize::from(width);
+    let mut frame = Frame::new(width, height);
     if height < 8 || width < 35 {
-        line(&mut buffer, 0, width, "cdu: terminal too small; q to quit")?;
-        io::stdout().write_all(&buffer)?;
+        frame.line(0, "cdu: terminal too small; q to quit");
+        let mut stdout = io::stdout().lock();
+        screen.flush(&mut stdout, (width, height), frame.rows)?;
         return Ok(());
     }
     let state = if job.is_some_and(|job| job.ready) {
@@ -984,25 +1062,21 @@ fn draw(
             .and_then(|s| s.report.as_ref())
             .map_or("no index", |r| r.mode.as_str())
     };
-    line(
-        &mut buffer,
+    frame.line(
         0,
-        width,
         &format!(
             "cdu {} - cached disk usage [{state}]",
             env!("CARGO_PKG_VERSION")
         ),
-    )?;
-    line(
-        &mut buffer,
+    );
+    frame.line(
         1,
-        width,
         if error_review.is_some() {
             "Recorded filesystem errors"
         } else {
             snapshot.map_or("Building the first metadata index...", |s| s.path.as_str())
         },
-    )?;
+    );
     if help {
         let lines = [
             "Navigation: arrows / hjkl, Enter, Backspace, PgUp/PgDn, Home/End",
@@ -1025,48 +1099,29 @@ fn draw(
             .enumerate()
             .take(usize::from(height.saturating_sub(3)))
         {
-            line(&mut buffer, index as u16 + 3, width, text)?;
+            frame.line(index as u16 + 3, text);
         }
     } else if let Some(review) = error_review {
-        line(
-            &mut buffer,
-            2,
-            width,
-            &format!(" {} recorded errors", review.entries.len()),
-        )?;
+        frame.line(2, &format!(" {} recorded errors", review.entries.len()));
         let page = usize::from(height - 7).max(1);
         let offset = review.selected / page * page;
         if review.entries.is_empty() {
-            line(
-                &mut buffer,
-                3,
-                width,
-                "No filesystem errors are recorded in the current index.",
-            )?;
+            frame.line(3, "No filesystem errors are recorded in the current index.");
         } else {
             for (index, error) in review.entries.iter().skip(offset).take(page).enumerate() {
                 let active = offset + index == review.selected;
-                if active {
-                    queue!(buffer, SetAttribute(Attribute::Reverse))?;
-                }
                 let message = display_name(OsStr::new(&error.message));
-                line(
-                    &mut buffer,
+                frame.styled(
                     index as u16 + 3,
-                    width,
+                    active,
                     &format!("! {} | {message}", error.path),
-                )?;
-                if active {
-                    queue!(buffer, SetAttribute(Attribute::Reset))?;
-                }
+                );
             }
         }
-        line(
-            &mut buffer,
+        frame.line(
             height - 4,
-            width,
             "Recorded paths and messages from the current metadata index.",
-        )?;
+        );
     } else if let Some(snapshot) = snapshot {
         let metric = |entry: &Entry| {
             if options.apparent {
@@ -1081,10 +1136,8 @@ fn draw(
             snapshot.totals.disk_bytes
         };
         let max = total.max(1);
-        line(
-            &mut buffer,
+        frame.line(
             2,
-            width,
             &format!(
                 " Recorded {} | {} items | {} errors | {} excluded",
                 human_bytes(total),
@@ -1092,7 +1145,7 @@ fn draw(
                 snapshot.totals.errors,
                 snapshot.totals.excluded,
             ),
-        )?;
+        );
         for (index, entry) in snapshot
             .entries
             .iter()
@@ -1100,9 +1153,6 @@ fn draw(
             .take(usize::from(height - 7))
         {
             let active = snapshot.offset + index == selected;
-            if active {
-                queue!(buffer, SetAttribute(Attribute::Reverse))?;
-            }
             let size = metric(entry);
             let flag = if entry.error.is_some() {
                 '!'
@@ -1136,10 +1186,7 @@ fn draw(
                 human_bytes(size),
                 entry.name
             );
-            line(&mut buffer, index as u16 + 3, width, &text)?;
-            if active {
-                queue!(buffer, SetAttribute(Attribute::Reset))?;
-            }
+            frame.styled(index as u16 + 3, active, &text);
         }
         let summary = if let Some(job) = job {
             if job.ready {
@@ -1187,14 +1234,9 @@ fn draw(
             "Cached row totals; root sampling confidence does not apply to this directory."
                 .to_owned()
         };
-        line(&mut buffer, height - 4, width, &summary)?;
+        frame.line(height - 4, &summary);
     } else if let Some(job) = job {
-        line(
-            &mut buffer,
-            3,
-            width,
-            &progress_text(&job.progress, options.apparent),
-        )?;
+        frame.line(3, &progress_text(&job.progress, options.apparent));
     }
     if !help {
         if let Some(review) = error_review {
@@ -1209,43 +1251,33 @@ fn draw(
                     )
                 })
                 .unwrap_or_else(|| "No recorded errors.".to_owned());
-            line(&mut buffer, height - 3, width, &detail)?;
+            frame.line(height - 3, &detail);
         } else if let Some(entry) = confirmation {
-            line(
-                &mut buffer,
+            frame.line(
                 height - 3,
-                width,
                 &format!(
                     "Permanently delete {}? Press y; any other key cancels.",
                     entry.name
                 ),
-            )?;
+            );
         } else {
-            line(
-                &mut buffer,
-                height - 3,
-                width,
-                &display_name(OsStr::new(message)),
-            )?;
+            frame.line(height - 3, &display_name(OsStr::new(message)));
         }
-        line(
-            &mut buffer,
+        frame.line(
             height - 2,
-            width,
             if error_review.is_some() {
                 " j/k navigate | Enter open directory | E/Esc close | ? help | q quit"
             } else {
                 " arrows/hjkl navigate | E errors | r refresh here | R exact | ? help | q quit"
             },
-        )?;
+        );
     }
     let mut stdout = io::stdout().lock();
-    stdout.write_all(&buffer)?;
-    stdout.flush()?;
+    screen.flush(&mut stdout, (width, height), frame.rows)?;
     Ok(())
 }
 
-fn line(buffer: &mut Vec<u8>, row: u16, width: usize, text: &str) -> io::Result<()> {
+fn crop(text: &str, width: usize) -> String {
     let mut used = 0;
     let mut cropped = String::new();
     for character in text.chars() {
@@ -1256,7 +1288,7 @@ fn line(buffer: &mut Vec<u8>, row: u16, width: usize, text: &str) -> io::Result<
         cropped.push(character);
         used += size;
     }
-    queue!(buffer, MoveTo(0, row), Print(cropped))
+    cropped
 }
 
 pub fn human_bytes(bytes: u64) -> String {
@@ -1311,5 +1343,36 @@ mod tests {
         let text = progress_text(&job, false);
         assert!(text.starts_with("Indexing: 12 dirs, 345 files"));
         assert!(text.contains("~2.0 GiB allocated (cached + checked)"));
+    }
+
+    #[test]
+    fn screen_diff_skips_identical_frames_and_only_rewrites_changed_rows() {
+        let mut screen = Screen::default();
+        let mut frame1 = Frame::new(80, 10);
+        frame1.line(0, "cdu - cached disk usage [scanning]");
+        frame1.line(3, "Scanning: 1 dirs, 10 files | size pending");
+
+        let mut initial = Vec::new();
+        screen
+            .flush(&mut initial, (80, 10), frame1.rows.clone())
+            .unwrap();
+        assert!(!initial.is_empty());
+        assert!(!String::from_utf8_lossy(&initial).contains("\x1b[2J"));
+
+        let mut unchanged = Vec::new();
+        screen.flush(&mut unchanged, (80, 10), frame1.rows).unwrap();
+        assert!(unchanged.is_empty());
+
+        let mut frame2 = Frame::new(80, 10);
+        frame2.line(0, "cdu - cached disk usage [scanning]");
+        frame2.line(3, "Scanning: 2 dirs, 25 files | size pending");
+        let mut update = Vec::new();
+        screen.flush(&mut update, (80, 10), frame2.rows).unwrap();
+        let rendered = String::from_utf8(update).unwrap();
+        assert!(!rendered.contains("\x1b[2J"));
+        assert!(rendered.contains("\x1b[?2026h"));
+        assert!(rendered.contains("\x1b[?2026l"));
+        assert!(rendered.contains("Scanning: 2 dirs, 25 files"));
+        assert!(!rendered.contains("cdu - cached disk usage"));
     }
 }

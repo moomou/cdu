@@ -173,6 +173,7 @@ class TerminalTests(unittest.TestCase):
             try:
                 terminal.wait_for(b" - cached disk usage")
                 terminal.quit()
+                self.assertNotIn(b"\x1b[2J", terminal.output)
             finally:
                 terminal.close()
             result = subprocess.run(
